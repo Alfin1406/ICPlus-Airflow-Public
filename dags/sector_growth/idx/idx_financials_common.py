@@ -116,11 +116,17 @@ FALLBACK_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
+IMPERSONATE_PROFILES = ("chrome124", "chrome131", "chrome", "safari15_5")
+
 API_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
     "Origin": "https://www.idx.co.id",
     "Referer": IDX_REFERER_URL,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "X-Requested-With": "XMLHttpRequest",
 }
 
 EXCEL_HEADERS = {
@@ -319,15 +325,19 @@ def _build_clean_idx_url(file_path: str) -> str:
     return f"https://www.idx.co.id{quote(clean_path, safe='/:-_.~()')}"
 
 
-def _create_warm_session():
-    """Buat session curl_cffi (+ warmup) jika tersedia, fallback ke requests.Session."""
+def _create_warm_session(profile_offset: int = 0):
+    """Buat session curl_cffi (+ verifikasi warmup) dengan rotasi profil, fallback ke requests."""
     try:
         from curl_cffi import requests as cffi_requests
 
-        for profile in ("chrome", "chrome131", "chrome124"):
+        offset = profile_offset % len(IMPERSONATE_PROFILES)
+        rotated = IMPERSONATE_PROFILES[offset:] + IMPERSONATE_PROFILES[:offset]
+
+        for profile in rotated:
+            sess = None
             try:
                 sess = cffi_requests.Session(impersonate=profile)
-                sess.get(
+                warm_resp = sess.get(
                     IDX_REFERER_URL,
                     headers={
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -335,10 +345,21 @@ def _create_warm_session():
                     },
                     timeout=30,
                 )
-                return sess, True
+                if warm_resp.status_code == 200:
+                    time.sleep(random.uniform(1.5, 3.0))
+                    return sess, True
+                print(
+                    f"    [WARN] Warmup profil '{profile}' HTTP {warm_resp.status_code}, coba profil lain..."
+                )
+                sess.close()
             except Exception:
+                if sess is not None:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
                 continue
-        return cffi_requests.Session(impersonate="chrome124"), True
+        return cffi_requests.Session(impersonate=rotated[0]), True
     except ImportError:
         import requests
 
@@ -354,6 +375,7 @@ def _create_warm_session():
                 },
                 timeout=30,
             )
+            time.sleep(random.uniform(1.5, 3.0))
         except Exception:
             pass
         return sess, False
@@ -700,27 +722,41 @@ def fetch_financial_report_links(
         "kodeEmiten": "",
     }
 
+    caller_session = session
     if session is None:
         session, using_cffi = _create_warm_session()
 
     print(f"[*] Mengambil daftar tautan Excel IDX ({year} - {periode}/{kuartal})...")
     resp = None
-    for attempt in range(1, 4):
-        resp = session.get(
-            IDX_API_URL,
-            params=params,
-            headers=_headers_for(API_HEADERS, using_cffi),
-            timeout=30,
-        )
-        if resp.status_code == 200:
-            break
-        print(f"    [WARN] API IDX HTTP {resp.status_code}, retry {attempt}/3...")
-        time.sleep(random.uniform(5.0, 9.0))
-        if attempt < 3:
-            session, using_cffi = _create_warm_session()
+    try:
+        for attempt in range(1, 4):
+            resp = session.get(
+                IDX_API_URL,
+                params=params,
+                headers=_headers_for(API_HEADERS, using_cffi),
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                break
+            print(f"    [WARN] API IDX HTTP {resp.status_code}, retry {attempt}/3...")
+            time.sleep(random.uniform(5.0, 9.0))
+            if attempt < 3:
+                if session is not None and session is not caller_session:
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
+                session, using_cffi = _create_warm_session(profile_offset=attempt)
 
-    resp.raise_for_status()
-    data = resp.json()
+        resp.raise_for_status()
+        data = resp.json()
+    finally:
+        if session is not None and session is not caller_session:
+            try:
+                session.close()
+            except Exception:
+                pass
+
     results = data.get("Results", data.get("data", []))
 
     excel_links: list[dict] = []
@@ -821,7 +857,11 @@ def scrape_idx_financials(
                     if resp.status_code == 403:
                         print(f"    [WARN] {kode} 403 Cloudflare, refresh session & retry {attempt}/3...")
                         time.sleep(random.uniform(8.0, 12.0))
-                        session, using_cffi = _create_warm_session()
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                        session, using_cffi = _create_warm_session(profile_offset=attempt)
                     else:
                         print(f"    [WARN] {kode} HTTP {resp.status_code}, retry {attempt}/3...")
                 except Exception as exc:
